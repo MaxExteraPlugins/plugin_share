@@ -1,5 +1,7 @@
 import ast
 import os
+import re
+import threading
 import time
 
 from android_utils import run_on_ui_thread
@@ -7,8 +9,8 @@ from base_plugin import BasePlugin
 from client_utils import (
     get_last_fragment,
     get_messages_controller,
+    get_selected_account,
     get_user_config,
-    run_on_queue,
     send_document,
 )
 from file_utils import (
@@ -30,14 +32,52 @@ __id__ = "plugin_share"
 __name__ = "Plugin Share"
 __description__ = "Share all installed plugins at once to any chat."
 __author__ = "@itNotMax - @MaxExteraPlugins"
-__version__ = "2.0.4"
+__version__ = "2.0.5"
 __min_version__ = "12.10.6"
 __icon__ = "MaxExteraPluginsStickers/12"
+
+
+_META_KEYS = (
+    "__name__",
+    "__description__",
+    "__version__",
+    "__author__",
+    "__id__",
+)
+_META_RE = re.compile(
+    r'^[ \t]*(__name__|__description__|__version__|__author__|__id__)[ \t]*=[ \t]*([\'"])((?:\\.|(?!\2).)*)\2',
+    re.MULTILINE,
+)
 
 
 def _parse_plugin_meta(file_path: str) -> Dict[str, str]:
     meta = {}
     try:
+        header = ""
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as fp:
+                header = fp.read(8192)
+        except Exception:
+            header = read_file(file_path) or ""
+
+        if not header:
+            return meta
+
+        for m in _META_RE.finditer(header):
+            key, val = m.group(1), m.group(3)
+            if key not in meta:
+                try:
+                    val = val.replace("\\n", "\n").replace("\\t", "\t").replace('\\"', '"').replace("\\'", "'")
+                except Exception:
+                    pass
+                meta[key] = val
+
+        if "__name__" in meta and "__version__" in meta:
+            return meta
+
+        if file_path.lower().endswith(".elyx"):
+            return meta
+
         source = read_file(file_path)
         if not source:
             return meta
@@ -45,13 +85,7 @@ def _parse_plugin_meta(file_path: str) -> Dict[str, str]:
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id in (
-                        "__name__",
-                        "__description__",
-                        "__version__",
-                        "__author__",
-                        "__id__",
-                    ):
+                    if isinstance(target, ast.Name) and target.id in _META_KEYS:
                         if isinstance(node.value, ast.Constant):
                             meta[target.id] = str(node.value.value)
     except Exception:
@@ -84,19 +118,23 @@ def _build_caption(meta: Dict[str, str], file_name: str,
     if not parts:
         parts.append(f"📦 {file_name}")
 
-    return "\n".join(parts)
+    caption = "\n".join(parts)
+    if len(caption) > 1024:
+        caption = caption[:1021] + "..."
+    return caption
 
 
-def _build_topic_reply(peer_id, topic_id):
+def _build_topic_reply(peer_id, topic_id, account=None):
     if not topic_id or topic_id <= 1:
         return None
     try:
-        from org.telegram.messenger import MessageObject, UserConfig
+        from org.telegram.messenger import MessageObject, MessagesController, UserConfig
+        acc = int(UserConfig.selectedAccount) if account is None else int(account)
         chat_id = int(-peer_id)
-        topic = get_messages_controller().getTopicsController().findTopic(chat_id, int(topic_id))
+        topic = MessagesController.getInstance(acc).getTopicsController().findTopic(chat_id, int(topic_id))
         if topic is None or topic.topicStartMessage is None:
             return None
-        obj = MessageObject(int(UserConfig.selectedAccount), topic.topicStartMessage, False, False)
+        obj = MessageObject(acc, topic.topicStartMessage, False, False)
         if obj.messageOwner is None:
             return None
         _ = obj.getId()
@@ -117,7 +155,7 @@ def _collect_plugin_files(plugins_dir: str):
             if entry.startswith(".") or entry.startswith("_"):
                 continue
             lower = entry.lower()
-            if lower.endswith(".plugin"):
+            if lower.endswith(".plugin") or lower.endswith(".elyx"):
                 plugin_files.append(full)
             elif lower.endswith(".py"):
                 py_files.append(full)
@@ -128,7 +166,7 @@ def _collect_plugin_files(plugins_dir: str):
 
 def _prepare_share_file(source_path: str, cache_dir: str):
     lower = source_path.lower()
-    if lower.endswith(".plugin"):
+    if lower.endswith(".plugin") or lower.endswith(".elyx"):
         return source_path, False
 
     content = read_file(source_path)
@@ -219,12 +257,27 @@ class AuthorChannelHelper:
 
     def on_event(self, event_type):
         try:
+            if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                return
             name = str(event_type).upper()
             if name.endswith("START") or name.endswith("RESUME"):
-                if self.is_subscribed() and not self.plugin.get_setting("was_subscribed", False):
-                    self.plugin.set_setting("was_subscribed", True)
-                    self._dismiss_active_dialog()
-                    self._notify_subscribed()
+                def _bg_check():
+                    try:
+                        if self._stopped or self.plugin.get_setting("was_subscribed", False):
+                            return
+                        if self.is_subscribed():
+                            def _ui_done():
+                                if self._stopped:
+                                    return
+                                self.plugin.set_setting("was_subscribed", True)
+                                self._dismiss_active_dialog()
+                                self._notify_subscribed()
+                            from android_utils import run_on_ui_thread
+                            run_on_ui_thread(_ui_done)
+                    except Exception:
+                        pass
+                from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+                run_on_queue(_bg_check, EXTERNAL_NETWORK_QUEUE)
         except Exception:
             pass
 
@@ -249,19 +302,28 @@ class AuthorChannelHelper:
     def _load_remote_links_async(self):
         def worker():
             try:
-                import urllib.request, json
+                if self._stopped:
+                    return
+                import time, urllib.request, json
+                now = int(time.time())
+                last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
+                if now - last_ts < 21600 and self.plugin.get_setting("remote_links_cache", None):
+                    if not int(self.plugin.get_setting("resolved_channel_id", 0) or 0):
+                        links = self._get_links()
+                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
+                    return
                 req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
                 with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200:
+                    if resp.status == 200 and not self._stopped:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, dict):
                             self.plugin.set_setting("remote_links_cache", json.dumps(data))
+                            self.plugin.set_setting("remote_links_cache_ts", now)
                             self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
-        import threading
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(worker, EXTERNAL_NETWORK_QUEUE)
 
     def _open_url(self, url: str, view=None):
         try:
@@ -284,30 +346,34 @@ class AuthorChannelHelper:
     def _resolve_channel_in_telegram(self, username: str):
         try:
             from org.telegram.messenger import UserConfig, MessagesController
-            from org.telegram.tgnet import TLRPC, ConnectionsManager, RequestDelegate
-            clean_user = username.lstrip("@")
+            from org.telegram.tgnet import TLRPC, ConnectionsManager
+            from client_utils import RequestCallback
+            clean_user = str(username or "").lstrip("@")
+            if not clean_user:
+                return
             acc = int(UserConfig.selectedAccount)
             mc = MessagesController.getInstance(acc)
             if not mc: return
             req = TLRPC.TL_contacts_resolveUsername()
             req.username = clean_user
             helper_ref = self
-            class Delegate(RequestDelegate):
-                def run(self, response, error):
-                    if error is None and response is not None:
-                        chats = getattr(response, "chats", None)
-                        if chats is not None and chats.size() > 0:
-                            for a in range(UserConfig.MAX_ACCOUNT_COUNT):
-                                try:
-                                    if UserConfig.getInstance(a).isClientActivated():
-                                        MessagesController.getInstance(a).putChats(chats, False)
-                                except Exception:
-                                    pass
-                            c = chats.get(0)
-                            cid = getattr(c, "id", 0)
-                            if cid > 0:
-                                helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
-            ConnectionsManager.getInstance(acc).sendRequest(req, Delegate())
+            def _on_resolved(response, error):
+                try:
+                    if helper_ref._stopped or error is not None or response is None:
+                        return
+                    chats = getattr(response, "chats", None)
+                    if chats is not None and chats.size() > 0:
+                        try:
+                            MessagesController.getInstance(acc).putChats(chats, False)
+                        except Exception:
+                            pass
+                        c = chats.get(0)
+                        cid = getattr(c, "id", 0)
+                        if cid > 0:
+                            helper_ref.plugin.set_setting("resolved_channel_id", int(cid))
+                except Exception:
+                    pass
+            ConnectionsManager.getInstance(acc).sendRequest(req, RequestCallback(_on_resolved, acc))
         except Exception:
             pass
 
@@ -363,7 +429,7 @@ class AuthorChannelHelper:
                             d_chan = getattr(mc, "dialogsChannelsOnly", None)
                             if d_chan is not None and d_chan.size() > 0:
                                 dialog_lists.append(d_chan)
-                            d_all = getattr(mc, "allDialogs", None)
+                            d_all = mc.getAllDialogs() if hasattr(mc, "getAllDialogs") else getattr(mc, "allDialogs", None)
                             if d_all is not None and d_all.size() > 0:
                                 dialog_lists.append(d_all)
 
@@ -426,25 +492,7 @@ class AuthorChannelHelper:
                                     except Exception:
                                         pass
 
-                                try:
-                                    cur = db.queryFinalized("SELECT uid, name FROM chats WHERE LOWER(name) LIKE ?", ["%" + target + "%"])
-                                    if cur is not None:
-                                        while cur.next():
-                                            c_id = cur.longValue(0)
-                                            if c_id > 0:
-                                                if not saved_cid:
-                                                    saved_cid = int(c_id)
-                                                    self.plugin.set_setting("resolved_channel_id", saved_cid)
-                                                cur_d = db.queryFinalized("SELECT did FROM dialogs WHERE did = ?", [JLong(-c_id)])
-                                                if cur_d is not None:
-                                                    in_dlg = bool(cur_d.next())
-                                                    cur_d.dispose()
-                                                    if in_dlg:
-                                                        cur.dispose()
-                                                        return True
-                                        cur.dispose()
-                                except Exception:
-                                    pass
+                                pass
                         except Exception:
                             pass
                 except Exception:
@@ -525,26 +573,8 @@ class AuthorChannelHelper:
             res.extend(author_items)
             res.append(Divider())
 
-        cleaned_items = []
         if original_items:
-            skipping_info = False
-            for item in original_items:
-                item_cls = type(item).__name__
-                if item_cls == "Header":
-                    txt = str(getattr(item, "text", "") or getattr(item, "title", "") or "").lower()
-                    if "информ" in txt or "inform" in txt:
-                        skipping_info = True
-                        continue
-                    else:
-                        skipping_info = False
-                elif skipping_info and item_cls == "Divider":
-                    skipping_info = False
-                    continue
-
-                if not skipping_info:
-                    cleaned_items.append(item)
-
-        res.extend(cleaned_items)
+            res.extend(original_items)
         return res
 
     def _dismiss_active_dialog(self):
@@ -558,7 +588,8 @@ class AuthorChannelHelper:
     def _is_dialog_active(self) -> bool:
         try:
             if self._active_dialog is not None:
-                return bool(self._active_dialog.isShowing())
+                dlg = self._active_dialog.get_dialog() if hasattr(self._active_dialog, "get_dialog") else self._active_dialog
+                return bool(dlg is not None and dlg.isShowing())
         except Exception:
             pass
         return False
@@ -573,7 +604,7 @@ class AuthorChannelHelper:
     def _check_initial_subscription_flow(self):
         def flow():
             try:
-                if self.plugin.get_setting("never_show_sub_prompt", False):
+                if self._stopped or self.plugin.get_setting("never_show_sub_prompt", False):
                     return
 
                 current_ver = str(getattr(self.plugin, "__version__", globals().get("__version__", "1.0.0")) or "1.0.0")
@@ -588,11 +619,12 @@ class AuthorChannelHelper:
                     self.plugin.set_setting("was_subscribed", True)
                     return
 
-                self._show_subscription_prompt(current_ver)
+                if not self._stopped:
+                    self._show_subscription_prompt(current_ver)
             except Exception:
                 pass
-        from android_utils import run_on_ui_thread
-        run_on_ui_thread(flow, 1500)
+        from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
+        run_on_queue(flow, EXTERNAL_NETWORK_QUEUE, 1500)
 
     def _create_card_content(self, act, title_text, message_text):
         try:
@@ -600,7 +632,6 @@ class AuthorChannelHelper:
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
             from org.telegram.ui.ActionBar import Theme
-            from client_utils import create_sticker_drawable
 
             dp = AndroidUtilities.dp
 
@@ -612,7 +643,10 @@ class AuthorChannelHelper:
             sticker_drawable = None
             if self.icon_sticker:
                 try:
-                    sticker_drawable = create_sticker_drawable(self.icon_sticker, dp(120), dp(120))
+                    import client_utils as _cu
+                    _csd_fn = getattr(_cu, "create_sticker_drawable", None)
+                    if callable(_csd_fn):
+                        sticker_drawable = _csd_fn(self.icon_sticker, dp(120), dp(120))
                 except Exception:
                     pass
 
@@ -653,7 +687,7 @@ class AuthorChannelHelper:
     def _show_subscription_prompt(self, current_ver: str):
         def show():
             try:
-                if self._is_dialog_active(): return
+                if self._stopped or self._is_dialog_active(): return
                 from client_utils import get_last_fragment
                 frag = get_last_fragment()
                 if not frag: return
@@ -711,14 +745,15 @@ class PluginExportPlugin(BasePlugin):
             self._author_helper.on_event(event_type)
 
     def on_plugin_load(self):
+        self._unloaded = False
+        self._exporting = threading.Lock()
         self._author_helper = AuthorChannelHelper(self, icon_sticker="MaxExteraPluginsStickers/12")
         self._author_helper.on_load()
-        pass
 
     def on_plugin_unload(self):
+        self._unloaded = True
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
-        pass
 
     def create_settings(self):
         try:
@@ -737,7 +772,7 @@ class PluginExportPlugin(BasePlugin):
                 text="Add caption",
                 default=True,
                 subtext="Attach metadata as a caption.",
-                icon="msg_text",
+                icon="msg_edit",
             ),
             Switch(
                 key="show_name",
@@ -811,7 +846,8 @@ class PluginExportPlugin(BasePlugin):
                                 peer_id = int(first)
                                 topic_id = 0
 
-                            reply_msg = _build_topic_reply(peer_id, topic_id)
+                            account = get_selected_account()
+                            reply_msg = _build_topic_reply(peer_id, topic_id, account)
 
                             if topicsFragment is not None:
                                 try:
@@ -823,7 +859,7 @@ class PluginExportPlugin(BasePlugin):
                             except Exception:
                                 pass
 
-                            plugin_ref._start_export(peer_id, reply_msg)
+                            plugin_ref._start_export(peer_id, reply_msg, account)
                         except Exception:
                             pass
                         return True
@@ -851,6 +887,7 @@ class PluginExportPlugin(BasePlugin):
         run_on_ui_thread(_do_open)
 
     def _export_to_saved(self):
+        account = get_selected_account()
         user_cfg = get_user_config()
         current_user = user_cfg.getCurrentUser()
         if not current_user:
@@ -858,12 +895,68 @@ class PluginExportPlugin(BasePlugin):
                 lambda: BulletinHelper.show_error("Cannot determine current user.")
             )
             return
-        self._start_export(current_user.id, None)
+        self._start_export(current_user.id, None, account)
 
-    def _start_export(self, peer_id, reply_msg):
-        run_on_queue(lambda: self._do_export(peer_id, reply_msg))
+    def _start_export(self, peer_id, reply_msg, account=None):
+        if account is None:
+            account = get_selected_account()
+        lock = getattr(self, "_exporting", None)
+        if lock is None:
+            self._exporting = threading.Lock()
+            lock = self._exporting
+        if not lock.acquire(blocking=False):
+            run_on_ui_thread(
+                lambda: BulletinHelper.show_info("Export is already in progress.")
+            )
+            return
+        t = threading.Thread(
+            target=self._do_export,
+            args=(peer_id, reply_msg, account),
+            daemon=True,
+        )
+        t.start()
 
-    def _do_export(self, peer_id, reply_msg):
+    def _send_one_document(self, peer_id, send_path, caption, reply_msg, account):
+        if reply_msg is not None:
+            try:
+                send_document(
+                    peer_id, send_path, caption=caption,
+                    replyToMsg=reply_msg, replyToTopMsg=reply_msg,
+                    account=account,
+                )
+                return
+            except TypeError:
+                pass
+            try:
+                send_document(
+                    peer_id, send_path, caption=caption,
+                    replyToMsg=reply_msg, replyToTopMsg=reply_msg,
+                )
+                return
+            except Exception:
+                send_document(
+                    peer_id, send_path, caption=caption,
+                    replyToMsg=reply_msg,
+                )
+        else:
+            try:
+                send_document(peer_id, send_path, caption=caption, account=account)
+            except TypeError:
+                send_document(peer_id, send_path, caption=caption)
+
+    def _cleanup_old_cache(self, share_cache_dir):
+        try:
+            for entry in os.listdir(share_cache_dir):
+                full = os.path.join(share_cache_dir, entry)
+                if os.path.isfile(full):
+                    try:
+                        delete_file(full)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _do_export(self, peer_id, reply_msg, account):
         try:
             plugins_dir = get_plugins_dir()
             plugin_files = _collect_plugin_files(plugins_dir)
@@ -882,48 +975,33 @@ class PluginExportPlugin(BasePlugin):
 
             share_cache_dir = os.path.join(get_cache_dir(), "plugin_share")
             ensure_dir_exists(share_cache_dir)
-            temp_paths = []
+            self._cleanup_old_cache(share_cache_dir)
 
             sent_count = 0
-            try:
-                for source_path in plugin_files:
-                    file_name = os.path.basename(source_path)
-                    send_path, is_temp = _prepare_share_file(source_path, share_cache_dir)
-                    if is_temp:
-                        temp_paths.append(send_path)
+            for source_path in plugin_files:
+                if getattr(self, "_unloaded", False):
+                    return
+                file_name = os.path.basename(source_path)
+                send_path, _ = _prepare_share_file(source_path, share_cache_dir)
 
-                    caption = ""
-                    if include_caption:
-                        meta = _parse_plugin_meta(source_path)
-                        caption = _build_caption(
-                            meta, file_name,
-                            show_name, show_version,
-                            show_desc, show_author,
-                        )
+                caption = ""
+                if include_caption:
+                    meta = _parse_plugin_meta(source_path)
+                    caption = _build_caption(
+                        meta, file_name,
+                        show_name, show_version,
+                        show_desc, show_author,
+                    )
 
-                    try:
-                        if reply_msg is not None:
-                            send_document(
-                                peer_id, send_path, caption=caption,
-                                replyToMsg=reply_msg, replyToTopMsg=reply_msg,
-                            )
-                        else:
-                            send_document(peer_id, send_path, caption=caption)
-                        sent_count += 1
-                        time.sleep(0.5)
-                    except Exception:
-                        try:
-                            send_document(peer_id, send_path, caption=caption)
-                            sent_count += 1
-                        except Exception:
-                            pass
-            finally:
-                for temp_path in temp_paths:
-                    try:
-                        delete_file(temp_path)
-                    except Exception:
-                        pass
+                try:
+                    self._send_one_document(peer_id, send_path, caption, reply_msg, account)
+                    sent_count += 1
+                    time.sleep(0.5)
+                except Exception:
+                    pass
 
+            if getattr(self, "_unloaded", False):
+                return
             total = sent_count
             run_on_ui_thread(
                 lambda: BulletinHelper.show_success(f"Sent {total} plugin(s) ✓")
@@ -934,3 +1012,8 @@ class PluginExportPlugin(BasePlugin):
             run_on_ui_thread(
                 lambda: BulletinHelper.show_error(f"Export failed: {err}")
             )
+        finally:
+            try:
+                self._exporting.release()
+            except Exception:
+                pass
